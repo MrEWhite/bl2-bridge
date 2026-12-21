@@ -1,0 +1,94 @@
+name: Borderlands 2 package
+
+# Builds the bridge for Borderlands 2 with b_ndebug=true (the plain Build workflow leaves asserts on)
+# and assembles the folder that goes into Borderlands 2\Binaries\Win32.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, 'bl2/**' ]
+    tags: [ 'v*' ]
+
+env:
+  DXVK_VERSION: "3.2.1"
+  # sha256 of dxvk-3.2.1/x64/d3d9.dll from the official release archive
+  DXVK_X64_D3D9_SHA256: "4dfa75535232d7197e20d03a04e4929883d0c8090338cd3d6a9d611d9bedb3db"
+
+jobs:
+  package:
+    runs-on: windows-2022
+    permissions:
+      contents: write  # the release step below
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Setup Meson
+      run: pip install meson==0.64.1 ninja  # same Meson as the Build workflow
+
+    - name: Build server (x64)
+      shell: cmd
+      run: ci\build_bl2.cmd x64
+
+    - name: Build client (x86)
+      shell: cmd
+      run: ci\build_bl2.cmd x86
+
+    - name: Fetch DXVK
+      shell: pwsh
+      run: |
+        $tar = "dxvk-$env:DXVK_VERSION.tar.gz"
+        Invoke-WebRequest "https://github.com/doitsujin/dxvk/releases/download/v$env:DXVK_VERSION/$tar" -OutFile $tar
+        tar -xzf $tar
+        $dll = "dxvk-$env:DXVK_VERSION\x64\d3d9.dll"
+        $hash = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne $env:DXVK_X64_D3D9_SHA256) { throw "DXVK x64 d3d9.dll hash mismatch: $hash" }
+        Invoke-WebRequest "https://raw.githubusercontent.com/doitsujin/dxvk/v$env:DXVK_VERSION/LICENSE" -OutFile DXVK-LICENSE.txt
+
+    - name: Assemble package
+      shell: pwsh
+      run: |
+        $pkg = "package\Win32"
+        New-Item -ItemType Directory -Force "$pkg\.trex" | Out-Null
+        Copy-Item _output\d3d9.dll $pkg
+        Copy-Item _output\.trex\NvRemixBridge.exe "$pkg\.trex"
+        Copy-Item "dxvk-$env:DXVK_VERSION\x64\d3d9.dll" "$pkg\.trex\d3d9vk_x64.dll"
+        Copy-Item DXVK-LICENSE.txt "$pkg\.trex"
+        Copy-Item dist\Borderlands2\dxvk.conf $pkg
+        Copy-Item dist\Borderlands2\.trex\bridge.conf "$pkg\.trex"
+        Copy-Item INSTALL-BL2.md, LICENSE-MIT, ThirdPartyLicenses.txt package
+        Get-ChildItem -Recurse -Force package | Select-Object FullName, Length
+
+    - name: Upload package
+      uses: actions/upload-artifact@v4
+      with:
+        name: bl2-bridge-${{ github.run_number }}
+        include-hidden-files: true
+        path: package
+
+    # A pushed tag vX.Y.Z publishes the package as release X.Y.Z, with that version's CHANGELOG section.
+    - name: Publish release
+      if: startsWith(github.ref, 'refs/tags/v')
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+        $lines = Get-Content CHANGELOG.md
+        $start = ($lines | Select-String -Pattern "^## $([regex]::Escape($ver))\s*$" | Select-Object -First 1).LineNumber
+        if (-not $start) { throw "CHANGELOG.md has no section for $ver" }
+        $rest = $lines[$start..($lines.Count - 1)]
+        $end = ($rest | Select-String -Pattern '^## ' | Select-Object -First 1).LineNumber
+        if ($end) { $rest = $rest[0..($end - 2)] }
+        Set-Content release-notes.md $rest
+        $zip = "bl2-bridge-$ver.zip"
+        Compress-Archive -Path package\* -DestinationPath $zip
+        # A tag that was moved and pushed again replaces its release.
+        gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY *> $null
+        if ($LASTEXITCODE -eq 0) {
+          gh release delete $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --yes
+          if ($LASTEXITCODE -ne 0) { throw "gh release delete failed" }
+        }
+        gh release create $env:GITHUB_REF_NAME $zip --repo $env:GITHUB_REPOSITORY --title "bl2-bridge $ver" --notes-file release-notes.md
+        if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
